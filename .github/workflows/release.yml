@@ -1,7 +1,16 @@
-name: Build & Release APK
+name: Tests & Controlled Release APK
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+  pull_request:
     branches:
       - main
     paths-ignore:
@@ -10,41 +19,19 @@ on:
       - '.gitignore'
   workflow_dispatch:
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    name: Build & Publish Release APK
+  test:
+    name: Unit & Robolectric Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Extract App Version from Gradle
-        id: version
-        run: |
-          VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')
-          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
-            echo "Error: Failed to extract versionName/versionCode from app/build.gradle.kts"
-            exit 1
-          fi
-          TAG_NAME="v${VERSION_NAME}"
-          APK_NAME="GhostLock-v${VERSION_NAME}.apk"
-          echo "Resolved GhostLock ${TAG_NAME} (versionCode=${VERSION_CODE})"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "release_name=GhostLock ${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -62,50 +49,132 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Setup Android Keystores & Signing
-        env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Create Ephemeral Debug Keystore for Tests
         run: |
-          RESOLVED_STORE_PASS="${STORE_PASSWORD:-ghostlock}"
-          RESOLVED_KEY_PASS="${KEY_PASSWORD:-ghostlock}"
-
-          # 1. Restore or generate debug.keystore (needed for Gradle debug signing validation & unit tests)
           if [ ! -f debug.keystore ]; then
             keytool -genkey -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-          # 2. Restore custom release keystore from GitHub Secrets, or generate fallback
-          if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
-            echo "Using release keystore from GitHub Secrets"
-            echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > my-upload-key.jks
-          elif [ ! -f my-upload-key.jks ]; then
-            echo "Generating fallback release keystore"
-            keytool -genkeypair -v -keystore my-upload-key.jks \
-              -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$RESOLVED_STORE_PASS" -keypass "$RESOLVED_KEY_PASS" \
-              -dname "CN=GhostLock, OU=Security, O=OpenSource, L=Global, ST=Privacy, C=US"
+              -keyalg RSA -keysize 2048 -validity 1 \
+              -dname "CN=Android Debug,O=Test,C=US"
           fi
 
       - name: Run Unit & Robolectric Tests
         run: ./gradlew :app:testDebugUnitTest
 
-      - name: Build Signed Release APK
+      - name: Cleanup Ephemeral Debug Keystore
+        if: always()
+        run: rm -f debug.keystore
+
+  release:
+    name: Build, Verify & Publish Signed Release APK
+    needs: test
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    concurrency:
+      group: ghostlock-release-${{ github.ref }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract & Validate App Version from Gradle
+        id: version
+        run: |
+          VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "Error: Failed to extract versionName/versionCode from app/build.gradle.kts"
+            exit 1
+          fi
+          TAG_NAME="v${VERSION_NAME}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "${TAG_NAME}" ]; then
+            echo "Error: Git tag '${GITHUB_REF_NAME}' does not match Gradle versionName '${TAG_NAME}'."
+            exit 1
+          fi
+          APK_NAME="GhostLock-v${VERSION_NAME}.apk"
+          echo "Resolved GhostLock ${TAG_NAME} (versionCode=${VERSION_CODE})"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_name=GhostLock ${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Required Signing Secrets & Expected Certificate (Fail-Closed)
         env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 }}
         run: |
-          export STORE_PASSWORD="${STORE_PASSWORD:-ghostlock}"
-          export KEY_PASSWORD="${KEY_PASSWORD:-ghostlock}"
-          ./gradlew :app:assembleRelease
+          MISSING=""
+          [ -z "$RELEASE_KEYSTORE_BASE64" ] && MISSING="${MISSING} RELEASE_KEYSTORE_BASE64"
+          [ -z "$STORE_PASSWORD" ] && MISSING="${MISSING} STORE_PASSWORD"
+          [ -z "$KEY_PASSWORD" ] && MISSING="${MISSING} KEY_PASSWORD"
+          [ -z "$EXPECTED_CERT_SHA256" ] && MISSING="${MISSING} EXPECTED_CERT_SHA256(variable)"
 
-      - name: Verify APK Signature & Prepare Versioned Artifact
+          if [ -n "$MISSING" ]; then
+            echo "Error: Refusing to build release APK. Missing required signing configuration:${MISSING}"
+            echo "No fallback keystore or default password is permitted."
+            exit 1
+          fi
+
+          NORM_EXPECTED=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n ' | tr '[:upper:]' '[:lower:]')
+          if ! printf '%s' "$NORM_EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "Error: EXPECTED_CERT_SHA256 variable must be a valid 64-character SHA-256 hex digest."
+            exit 1
+          fi
+          echo "All required signing configuration entries are present."
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Executable Gradle Wrapper
+        run: |
+          if [ ! -f gradlew ]; then
+            gradle wrapper
+          fi
+          chmod +x gradlew
+
+      - name: Decode Release Keystore into RUNNER_TEMP
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/upload-keystore.jks"
+          umask 077
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "Error: Decoded keystore file is empty."
+            exit 1
+          fi
+          echo "Release keystore decoded to temporary runner path with restricted permissions."
+
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease
+
+      - name: Verify APK Signature & Certificate SHA-256
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
         run: |
           APK_SOURCE="app/build/outputs/apk/release/app-release.apk"
-          APK_TARGET="release-artifacts/${{ steps.version.outputs.apk_name }}"
+          APK_TARGET="release-artifacts/${APK_NAME}"
           if [ ! -f "$APK_SOURCE" ]; then
             echo "Error: Signed release APK not found at $APK_SOURCE"
             exit 1
@@ -114,15 +183,34 @@ jobs:
           mkdir -p release-artifacts
           cp "$APK_SOURCE" "$APK_TARGET"
 
-          # Verify APK v1/v2/v3 signature with Android SDK apksigner if available
           APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
-          if [ -n "$APKSIGNER" ]; then
-            echo "Verifying APK signature with $APKSIGNER..."
-            "$APKSIGNER" verify --print-certs "$APK_TARGET"
+          if [ -z "$APKSIGNER" ]; then
+            echo "Error: apksigner not found in Android SDK build-tools. Refusing to publish unverified APK."
+            exit 1
           fi
 
-          # Generate SHA-256 checksum for download verification
-          (cd release-artifacts && sha256sum "${{ steps.version.outputs.apk_name }}" > "${{ steps.version.outputs.apk_name }}.sha256")
+          echo "Verifying APK signature with apksigner..."
+          "$APKSIGNER" verify --verbose --print-certs "$APK_TARGET" > "${RUNNER_TEMP}/apksigner_output.txt"
+          cat "${RUNNER_TEMP}/apksigner_output.txt"
+
+          ACTUAL_SHA256=$(grep -iE 'Signer #1 certificate SHA-256 digest:' "${RUNNER_TEMP}/apksigner_output.txt" | head -n1 | sed -E 's/.*:[[:space:]]*//' | tr -d ':\r\n ' | tr '[:upper:]' '[:lower:]')
+          EXPECTED_SHA256=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n ' | tr '[:upper:]' '[:lower:]')
+
+          if [ -z "$ACTUAL_SHA256" ]; then
+            echo "Error: Could not extract Signer #1 SHA-256 certificate digest from apksigner output."
+            exit 1
+          fi
+
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "Error: APK signer certificate SHA-256 does NOT match EXPECTED_CERT_SHA256!"
+            echo "Actual:   ${ACTUAL_SHA256}"
+            echo "Expected: ${EXPECTED_SHA256}"
+            rm -rf release-artifacts
+            exit 1
+          fi
+
+          echo "Signature verified and matches EXPECTED_CERT_SHA256."
+          (cd release-artifacts && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
           ls -lh release-artifacts/
 
       - name: Upload Release APK Artifact
@@ -148,3 +236,7 @@ jobs:
             release-artifacts/${{ steps.version.outputs.apk_name }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup Temporary Signing Files
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/upload-keystore.jks" "${RUNNER_TEMP}/apksigner_output.txt"

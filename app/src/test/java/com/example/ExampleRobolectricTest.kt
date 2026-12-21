@@ -110,11 +110,11 @@ class ExampleRobolectricTest {
 
   @Test
   fun `github update checker pins strictly to official repo and compares semver`() {
-    assertEquals("cmensah/GhostLock", GitHubUpdateChecker.OFFICIAL_REPO_SLUG)
+    assertEquals("claude-mensah/GhostLock", GitHubUpdateChecker.OFFICIAL_REPO_SLUG)
 
-    assertTrue(GitHubUpdateChecker.isSafeGitHubReleaseUrl("https://github.com/cmensah/GhostLock/releases/tag/v1.2.0"))
+    assertTrue(GitHubUpdateChecker.isSafeGitHubReleaseUrl("https://github.com/claude-mensah/GhostLock/releases/tag/v1.2.0"))
     assertFalse(GitHubUpdateChecker.isSafeGitHubReleaseUrl("https://github.com/other-user/GhostLock/releases/tag/v1.2.0"))
-    assertFalse(GitHubUpdateChecker.isSafeGitHubReleaseUrl("http://github.com/cmensah/GhostLock/releases"))
+    assertFalse(GitHubUpdateChecker.isSafeGitHubReleaseUrl("http://github.com/claude-mensah/GhostLock/releases"))
     assertFalse(GitHubUpdateChecker.isSafeGitHubReleaseUrl("https://evil.example.com/apk"))
 
     assertTrue(GitHubUpdateChecker.isRemoteVersionNewer("1.1.0", "v1.2.0"))

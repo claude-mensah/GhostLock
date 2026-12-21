@@ -11,17 +11,17 @@ import java.net.URL
 
 /**
  * Privacy-first, read-only GitHub Releases update checker pinned exclusively
- * to the official GhostLock repository (cmensah/GhostLock).
+ * to the official GhostLock repository (claude-mensah/GhostLock).
  * Sends zero tracking headers or user telemetry — only reads public release metadata.
  */
 object GitHubUpdateChecker {
-  const val OFFICIAL_REPO_SLUG = "cmensah/GhostLock"
+  const val OFFICIAL_REPO_SLUG = "claude-mensah/GhostLock"
   const val OFFICIAL_RELEASES_URL = "https://github.com/$OFFICIAL_REPO_SLUG/releases"
   private const val OFFICIAL_REPO_URL_PREFIX = "https://github.com/$OFFICIAL_REPO_SLUG/"
   private const val OFFICIAL_LATEST_RELEASE_API = "https://api.github.com/repos/$OFFICIAL_REPO_SLUG/releases/latest"
 
   /**
-   * Ensures any opened release URL belongs strictly to the official cmensah/GhostLock repository over HTTPS.
+   * Ensures any opened release URL belongs strictly to the official claude-mensah/GhostLock repository over HTTPS.
    */
   fun isSafeGitHubReleaseUrl(url: String): Boolean {
     val trimmed = url.trim()
