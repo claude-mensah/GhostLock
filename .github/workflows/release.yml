@@ -71,22 +71,17 @@ jobs:
           RESOLVED_KEY_PASS="${KEY_PASSWORD:-ghostlock}"
 
           # 1. Restore or generate debug.keystore (needed for Gradle debug signing validation & unit tests)
-          if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-          elif [ ! -f debug.keystore ]; then
+          if [ ! -f debug.keystore ]; then
             keytool -genkey -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          # 2. Restore custom release keystore from GitHub Secrets, base64 backup, or generate fallback
+          # 2. Restore custom release keystore from GitHub Secrets, or generate fallback
           if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
             echo "Using release keystore from GitHub Secrets"
             echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > my-upload-key.jks
-          elif [ -f my-upload-key.jks.base64 ]; then
-            echo "Restoring release keystore from repository base64"
-            base64 -d my-upload-key.jks.base64 > my-upload-key.jks
           elif [ ! -f my-upload-key.jks ]; then
             echo "Generating fallback release keystore"
             keytool -genkeypair -v -keystore my-upload-key.jks \

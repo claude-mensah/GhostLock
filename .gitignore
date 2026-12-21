@@ -18,3 +18,9 @@ local.properties
 debug.keystore
 my-upload-key.jks
 *.jks
+
+# Signing keys - never commit
+*.jks.base64
+*.keystore
+*.keystore.base64
+.aistudio/
