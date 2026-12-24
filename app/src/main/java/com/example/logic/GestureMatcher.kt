@@ -8,7 +8,7 @@ import kotlin.math.sqrt
 
 object GestureMatcher {
   private const val SAMPLE_COUNT = 32
-  private const val MATCH_THRESHOLD = 0.65f // 65% match similarity requirement
+  const val DEFAULT_MATCH_THRESHOLD = 0.65f
 
   /**
    * Resamples, scales, and centers a list of raw points into normalized space [0..1] x [0..1]
@@ -58,9 +58,9 @@ object GestureMatcher {
 
     // 3. Find bounding box & center
     var minX = Float.MAX_VALUE
-    var maxX = Float.MIN_VALUE
+    var maxX = -Float.MAX_VALUE
     var minY = Float.MAX_VALUE
-    var maxY = Float.MIN_VALUE
+    var maxY = -Float.MAX_VALUE
 
     for (p in resampled) {
       if (p.x < minX) minX = p.x
@@ -73,11 +73,13 @@ object GestureMatcher {
     val height = (maxY - minY).coerceAtLeast(0.0001f)
     val maxDim = maxOf(width, height)
 
-    // 4. Center and scale into [0..1]
+    // 4. Center on the bounding-box center (translation invariance) and scale
+    val centerX = (minX + maxX) / 2f
+    val centerY = (minY + maxY) / 2f
     return resampled.map { p ->
       PointF(
-        x = (p.x - minX) / maxDim,
-        y = (p.y - minY) / maxDim
+        x = 0.5f + (p.x - centerX) / maxDim,
+        y = 0.5f + (p.y - centerY) / maxDim
       )
     }
   }
@@ -91,7 +93,10 @@ object GestureMatcher {
     val candidate = normalize(candidateRaw)
     if (candidate.isEmpty()) return 0f
 
-    val normalizedTemplate = if (template.size != SAMPLE_COUNT) normalize(template) else template
+    // Always renormalize: templates saved by older versions used min-corner
+    // normalization, current ones are bbox-centered. Renormalizing both sides
+    // keeps existing users able to unlock after the upgrade.
+    val normalizedTemplate = normalize(template)
     if (normalizedTemplate.isEmpty()) return 0f
 
     val count = minOf(candidate.size, normalizedTemplate.size)
@@ -124,11 +129,29 @@ object GestureMatcher {
     val distanceScore = (1f - (avgDistance / 0.45f)).coerceIn(0f, 1f)
 
     // Composite score weighted 60% distance, 40% directional vector
-    return (distanceScore * 0.6f + avgAngleMatch * 0.4f).coerceIn(0f, 1f)
+    var score = (distanceScore * 0.6f + avgAngleMatch * 0.4f).coerceIn(0f, 1f)
+
+    // Mirror guard: if the horizontally mirrored candidate matches the template
+    // better than the candidate itself, it is a mirrored symbol, not the secret.
+    val mirrored = candidate.map { PointF(1f - it.x, it.y) }
+    var mirrorDistance = 0f
+    for (i in 0 until count) {
+      val dx = mirrored[i].x - normalizedTemplate[i].x
+      val dy = mirrored[i].y - normalizedTemplate[i].y
+      mirrorDistance += sqrt(dx * dx + dy * dy)
+    }
+    if (mirrorDistance / count < avgDistance - 0.05f) {
+      score = minOf(score, 0.49f)
+    }
+    return score
   }
 
-  fun isMatch(candidateRaw: List<PointF>, template: List<PointF>): Boolean {
+  fun isMatch(
+    candidateRaw: List<PointF>,
+    template: List<PointF>,
+    threshold: Float = DEFAULT_MATCH_THRESHOLD
+  ): Boolean {
     val score = calculateMatchScore(candidateRaw, template)
-    return score >= MATCH_THRESHOLD
+    return score >= threshold.coerceIn(0.50f, 0.90f)
   }
 }
