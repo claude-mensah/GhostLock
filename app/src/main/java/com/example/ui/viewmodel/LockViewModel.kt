@@ -62,7 +62,8 @@ data class LockUiState(
   val failedAttempts: Int = 0,
   val updateCheckStatus: UpdateCheckStatus = UpdateCheckStatus.IDLE,
   val availableUpdate: ReleaseUpdateInfo? = null,
-  val showUpdateBanner: Boolean = false
+  val showUpdateBanner: Boolean = false,
+  val awaitingSecondFactorPin: Boolean = false
 )
 
 class LockViewModel(application: Application) : AndroidViewModel(application) {
@@ -181,7 +182,7 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     if (points.size < 4) return
     val template = _uiState.value.config.savedSymbolPoints
     val score = GestureMatcher.calculateMatchScore(points, template)
-    val isMatch = score >= 0.65f
+    val isMatch = score >= _uiState.value.config.gestureMatchThreshold.coerceIn(0.50f, 0.90f)
     val percent = (score * 100).toInt()
 
     if (isTestMode) {
@@ -349,6 +350,7 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
   fun dismissEmergencyPin() {
     _uiState.update {
       it.copy(
+        awaitingSecondFactorPin = false,
         isEmergencyPinOpen = false,
         enteredEmergencyPin = "",
         isPinError = false
@@ -411,6 +413,23 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     detailCode: EventDetailCode,
     detailArg: String = ""
   ) {
+    // Optional second factor: gesture/taps/quadrants first, emergency PIN second.
+    if (_uiState.value.config.requirePinAfterGesture &&
+      eventType != EventType.UNLOCKED_FAILSAFE_PIN &&
+      !_uiState.value.awaitingSecondFactorPin
+    ) {
+      triggerHapticFeedback()
+      _uiState.update {
+        it.copy(
+          awaitingSecondFactorPin = true,
+          isEmergencyPinOpen = true,
+          enteredEmergencyPin = "",
+          isPinError = false
+        )
+      }
+      refreshPinLockoutTicker()
+      return
+    }
     triggerHapticFeedback()
     deadBatteryJob?.cancel()
     repository.logEvent(type = eventType, detailCode = detailCode, detailArg = detailArg)
@@ -422,7 +441,8 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         isPinError = false,
         practiceFeedback = PracticeFeedback.None,
         isShowingDeadBattery = false,
-        failedAttempts = 0
+        failedAttempts = 0,
+        awaitingSecondFactorPin = false
       )
     }
   }
@@ -531,11 +551,22 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun setBackupPin(pin: String) {
-    if (pin.length in 4..8) {
-      repository.saveEmergencyPin(pin)
+    if (SecurityConfig.isAcceptablePin(pin) && repository.saveEmergencyPin(pin)) {
       _uiState.update { it.copy(showPinConfigDialog = false) }
     }
   }
+
+  fun setGestureMatchThreshold(threshold: Float) {
+    repository.updateConfig(
+      _uiState.value.config.copy(gestureMatchThreshold = threshold.coerceIn(0.50f, 0.90f))
+    )
+  }
+
+  fun toggleRequirePinAfterGesture(enabled: Boolean) {
+    repository.updateConfig(_uiState.value.config.copy(requirePinAfterGesture = enabled))
+  }
+
+  fun exportEncryptedLogs(): String = repository.exportEncryptedEvents()
 
   // --- GitHub Release Update Checker (Official Repository Only) ---
 

@@ -33,6 +33,20 @@ class SecurityRepository(
   val eventsFlow: StateFlow<List<SecurityEvent>> = _eventsFlow.asStateFlow()
 
   private fun loadConfig(): SecurityConfig {
+    // Encrypted whole-config blob (audit v1.1): no plaintext strategy fields at rest.
+    prefs.getString(KEY_CONFIG_ENCRYPTED, null)?.let { blob ->
+      cryptoVault.decrypt(blob)?.let { json ->
+        runCatching { return configFromJson(JSONObject(json)) }
+      }
+    }
+    val legacy = loadLegacyConfig()
+    // Migrate legacy plaintext fields into the encrypted blob, then erase them.
+    persistEncryptedConfig(legacy)
+    prefs.edit().apply { LEGACY_PLAINTEXT_KEYS.forEach { remove(it) }; apply() }
+    return legacy
+  }
+
+  private fun loadLegacyConfig(): SecurityConfig {
     // Migrate legacy plaintext backup_pin if present
     val legacyPin = prefs.getString("backup_pin", null)
     val existingHash = prefs.getString("pin_hash", null)
@@ -139,45 +153,89 @@ class SecurityRepository(
 
   fun updateConfig(config: SecurityConfig) {
     _configFlow.value = config
-    val encryptedCombo = cryptoVault.encrypt(config.savedQuadrantCombo.joinToString(","))
-    val encryptedPoints = cryptoVault.encrypt(serializePoints(config.savedSymbolPoints))
-    prefs.edit().apply {
-      putString("unlock_type", config.activeUnlockType.name)
-      putString("failsafe_corner", config.failsafeCorner.name)
-      putString("decoy_mode", config.decoyMode.name)
-      putInt("tap_count", config.savedTapCount)
-      putInt("pin_length", config.pinLength)
-      putBoolean("is_custom_pin", config.isCustomPinConfigured)
-      putBoolean("fake_shutdown", config.enableFakeShutdown)
-      putBoolean("vibrate_on_success", config.vibrateOnSuccess)
-      putBoolean("dim_brightness", config.dimBrightnessToMin)
-      putInt("arm_delay", config.armDelaySeconds)
-      putBoolean("enable_lock_task", config.enableLockTask)
-      putBoolean("auto_reopen_on_home", config.autoReopenOnHome)
-      putBoolean("show_dead_battery_on_tamper", config.showDeadBatteryOnTamper)
-      putBoolean("enable_motion_detection", config.enableMotionDetection)
-      putString("motion_sensitivity", config.motionSensitivity.name)
-      putString("app_icon_alias", config.appIconAlias.name)
-      putBoolean("onboarding_completed", config.onboardingCompleted)
-      putString("selected_language_tag", config.selectedLanguageTag)
-      putBoolean("enable_update_check", config.enableUpdateCheck)
-      remove("github_repo_slug")
-      putString("dismissed_release_tag", config.dismissedReleaseTag)
-      putLong("last_update_check_ms", config.lastUpdateCheckMs)
-      putString("quadrant_combo", encryptedCombo)
-      putString("symbol_points", encryptedPoints)
-      apply()
-    }
+    persistEncryptedConfig(config)
+    prefs.edit().apply { LEGACY_PLAINTEXT_KEYS.forEach { remove(it) }; apply() }
   }
 
-  fun saveEmergencyPin(pin: String) {
+  private fun persistEncryptedConfig(config: SecurityConfig) {
+    prefs.edit()
+      .putString(KEY_CONFIG_ENCRYPTED, cryptoVault.encrypt(configToJson(config).toString()))
+      .apply()
+  }
+
+  private fun configToJson(c: SecurityConfig): JSONObject = JSONObject().apply {
+    put("unlock_type", c.activeUnlockType.name)
+    put("symbol_points", JSONArray(serializePoints(c.savedSymbolPoints)))
+    put("tap_count", c.savedTapCount)
+    put("quadrant_combo", c.savedQuadrantCombo.joinToString(","))
+    put("pin_length", c.pinLength)
+    put("is_custom_pin", c.isCustomPinConfigured)
+    put("failsafe_corner", c.failsafeCorner.name)
+    put("decoy_mode", c.decoyMode.name)
+    put("fake_shutdown", c.enableFakeShutdown)
+    put("vibrate_on_success", c.vibrateOnSuccess)
+    put("dim_brightness", c.dimBrightnessToMin)
+    put("arm_delay", c.armDelaySeconds)
+    put("enable_lock_task", c.enableLockTask)
+    put("auto_reopen_on_home", c.autoReopenOnHome)
+    put("show_dead_battery_on_tamper", c.showDeadBatteryOnTamper)
+    put("enable_motion_detection", c.enableMotionDetection)
+    put("motion_sensitivity", c.motionSensitivity.name)
+    put("app_icon_alias", c.appIconAlias.name)
+    put("onboarding_completed", c.onboardingCompleted)
+    put("selected_language_tag", c.selectedLanguageTag)
+    put("enable_update_check", c.enableUpdateCheck)
+    put("dismissed_release_tag", c.dismissedReleaseTag)
+    put("last_update_check_ms", c.lastUpdateCheckMs)
+    put("gesture_threshold", c.gestureMatchThreshold.toDouble())
+    put("require_pin_after_gesture", c.requirePinAfterGesture)
+  }
+
+  private fun configFromJson(o: JSONObject): SecurityConfig {
+    fun <T : Enum<T>> enumOr(name: String, values: Array<T>, fallback: T): T =
+      values.firstOrNull { it.name == o.optString(name) } ?: fallback
+    val combo = o.optString("quadrant_combo", "1,2,4,3").split(",")
+      .mapNotNull { it.trim().toIntOrNull() }.ifEmpty { listOf(1, 2, 4, 3) }
+    val points = o.optJSONArray("symbol_points")?.let { parsePoints(it.toString()) }
+      ?: SecurityConfig.defaultSymbolPoints()
+    return SecurityConfig(
+      activeUnlockType = enumOr("unlock_type", UnlockType.values(), UnlockType.SYMBOL),
+      savedSymbolPoints = points,
+      savedTapCount = o.optInt("tap_count", 4),
+      savedQuadrantCombo = combo,
+      pinLength = o.optInt("pin_length", 4),
+      isCustomPinConfigured = o.optBoolean("is_custom_pin", false),
+      failsafeCorner = enumOr("failsafe_corner", FailsafeCorner.values(), FailsafeCorner.TOP_RIGHT),
+      decoyMode = enumOr("decoy_mode", DecoyMode.values(), DecoyMode.PITCH_BLACK),
+      enableFakeShutdown = o.optBoolean("fake_shutdown", true),
+      vibrateOnSuccess = o.optBoolean("vibrate_on_success", true),
+      dimBrightnessToMin = o.optBoolean("dim_brightness", true),
+      armDelaySeconds = o.optInt("arm_delay", 3),
+      enableLockTask = o.optBoolean("enable_lock_task", true),
+      autoReopenOnHome = o.optBoolean("auto_reopen_on_home", true),
+      showDeadBatteryOnTamper = o.optBoolean("show_dead_battery_on_tamper", true),
+      enableMotionDetection = o.optBoolean("enable_motion_detection", false),
+      motionSensitivity = enumOr("motion_sensitivity", MotionSensitivity.values(), MotionSensitivity.MEDIUM),
+      appIconAlias = enumOr("app_icon_alias", AppIconAlias.values(), AppIconAlias.GHOSTLOCK),
+      onboardingCompleted = o.optBoolean("onboarding_completed", false),
+      selectedLanguageTag = o.optString("selected_language_tag", ""),
+      enableUpdateCheck = o.optBoolean("enable_update_check", true),
+      dismissedReleaseTag = o.optString("dismissed_release_tag", ""),
+      lastUpdateCheckMs = o.optLong("last_update_check_ms", 0L),
+      gestureMatchThreshold = o.optDouble("gesture_threshold", 0.65)
+        .toFloat().coerceIn(0.50f, 0.90f),
+      requirePinAfterGesture = o.optBoolean("require_pin_after_gesture", false)
+    )
+  }
+
+  /** Returns false and changes nothing for weak/default PINs (blocked everywhere). */
+  fun saveEmergencyPin(pin: String): Boolean {
+    if (!SecurityConfig.isAcceptablePin(pin)) return false
     val (hash, salt) = cryptoVault.hashPin(pin)
-    val isCustom = pin != SecurityConfig.DEFAULT_LEGACY_PIN
+    val isCustom = true
     prefs.edit()
       .putString("pin_hash", hash)
       .putString("pin_salt", salt)
-      .putInt("pin_length", pin.length)
-      .putBoolean("is_custom_pin", isCustom)
       .remove("backup_pin")
       .apply()
     val updated = _configFlow.value.copy(
@@ -185,9 +243,12 @@ class SecurityRepository(
       isCustomPinConfigured = isCustom
     )
     _configFlow.value = updated
+    persistEncryptedConfig(updated)
+    return true
   }
 
   fun verifyEmergencyPin(pin: String): Boolean {
+    if (pin == SecurityConfig.DEFAULT_LEGACY_PIN) return false
     val hash = prefs.getString("pin_hash", null) ?: return false
     val salt = prefs.getString("pin_salt", null) ?: return false
     return cryptoVault.verifyPin(pin, hash, salt)
@@ -257,6 +318,10 @@ class SecurityRepository(
     saveEvents(trimmed)
   }
 
+  /** Encrypted (AES-256-GCM, device key) journal export payload for share intents. */
+  fun exportEncryptedEvents(): String =
+    prefs.getString("security_events", null) ?: cryptoVault.encrypt("[]")
+
   fun clearLogs() {
     _eventsFlow.value = emptyList()
     prefs.edit().remove("security_events").apply()
@@ -306,5 +371,18 @@ class SecurityRepository(
       }
       list
     }.getOrDefault(emptyList())
+  }
+
+  companion object {
+    private const val KEY_CONFIG_ENCRYPTED = "config_encrypted_v2"
+    private val LEGACY_PLAINTEXT_KEYS = listOf(
+      "unlock_type", "failsafe_corner", "decoy_mode", "tap_count", "pin_length",
+      "is_custom_pin", "fake_shutdown", "vibrate_on_success", "dim_brightness",
+      "arm_delay", "enable_lock_task", "auto_reopen_on_home",
+      "show_dead_battery_on_tamper", "enable_motion_detection", "motion_sensitivity",
+      "app_icon_alias", "onboarding_completed", "selected_language_tag",
+      "enable_update_check", "github_repo_slug", "dismissed_release_tag",
+      "last_update_check_ms", "quadrant_combo", "symbol_points", "backup_pin"
+    )
   }
 }

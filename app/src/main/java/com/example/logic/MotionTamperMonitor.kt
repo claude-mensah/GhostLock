@@ -66,11 +66,13 @@ class MotionTamperMonitor(
     val magnitude = if (event.sensor.type == Sensor.TYPE_LINEAR_ACCELERATION) {
       computeMagnitude(event.values[0], event.values[1], event.values[2])
     } else {
+      // Raw accelerometer fallback: gravity-filter residuals are noisier, so the
+      // effective threshold is raised (see exceedsThreshold overload).
       val linear = extractLinearFromRaw(event.values)
       computeMagnitude(linear[0], linear[1], linear[2])
     }
 
-    if (exceedsThreshold(magnitude, sensitivity) && (now - lastTriggerMs >= TRIGGER_COOLDOWN_MS)) {
+    if (exceedsThreshold(magnitude, sensitivity, rawFallback = event.sensor.type != Sensor.TYPE_LINEAR_ACCELERATION) && (now - lastTriggerMs >= TRIGGER_COOLDOWN_MS)) {
       lastTriggerMs = now
       onMotionDetected(magnitude)
     }
@@ -114,5 +116,17 @@ class MotionTamperMonitor(
     fun exceedsThreshold(magnitudeMs2: Float, sensitivity: MotionSensitivity): Boolean {
       return magnitudeMs2 >= sensitivity.thresholdMs2
     }
+
+    /** Raw-accelerometer residuals need a higher bar than true linear acceleration. */
+    fun exceedsThreshold(
+      magnitudeMs2: Float,
+      sensitivity: MotionSensitivity,
+      rawFallback: Boolean
+    ): Boolean {
+      val factor = if (rawFallback) RAW_FALLBACK_THRESHOLD_FACTOR else 1f
+      return magnitudeMs2 >= sensitivity.thresholdMs2 * factor
+    }
+
+    const val RAW_FALLBACK_THRESHOLD_FACTOR = 1.15f
   }
 }

@@ -1,5 +1,7 @@
 package com.example.data.model
 
+import java.util.concurrent.atomic.AtomicLong
+
 enum class UnlockType(val displayName: String, val description: String) {
   SYMBOL("Drawn Symbol", "Draw a secret continuous symbol or shape anywhere on the dark screen"),
   TAP_COUNT("Tap Sequence", "Tap the screen a secret number of times in rhythm"),
@@ -72,7 +74,7 @@ enum class EventDetailCode {
 }
 
 data class SecurityEvent(
-  val id: Long = System.currentTimeMillis(),
+  val id: Long = nextEventId(),
   val timestamp: Long = System.currentTimeMillis(),
   val eventType: EventType,
   val details: String = "",
@@ -131,10 +133,22 @@ data class SecurityConfig(
   val selectedLanguageTag: String = "", // Empty string = System Default
   val enableUpdateCheck: Boolean = true,
   val dismissedReleaseTag: String = "",
-  val lastUpdateCheckMs: Long = 0L
+  val lastUpdateCheckMs: Long = 0L,
+  /** Gesture similarity threshold in [0.50, 0.90]; higher is stricter. */
+  val gestureMatchThreshold: Float = DEFAULT_GESTURE_THRESHOLD,
+  /** Optional second factor: correct gesture/taps/quadrants then emergency PIN. */
+  val requirePinAfterGesture: Boolean = false
 ) {
   companion object {
     const val DEFAULT_LEGACY_PIN = "1234"
+    const val DEFAULT_GESTURE_THRESHOLD = 0.65f
+
+    /** Weak PINs rejected everywhere, not only in onboarding UI. */
+    val WEAK_PINS = setOf("1234", "0000", "1111", "123456", "000000", "654321", "121212")
+
+    fun isAcceptablePin(pin: String): Boolean =
+      pin.length in 4..8 && pin.all { it.isDigit() } && pin !in WEAK_PINS &&
+        pin.toSet().size > 1
 
     fun defaultSymbolPoints(): List<PointF> {
       return listOf(
